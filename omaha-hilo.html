@@ -1506,7 +1506,7 @@
       enableHeroControls();
     } else {
       disableHeroControls();
-      aiTimer = setTimeout(() => executeAiAction(actor), 650);
+      aiTimer = setTimeout(() => executeAiAction(actor), AI_THINK_MS);
     }
   }
 
@@ -1804,14 +1804,23 @@
   //   bluffRate   : ブラフする確率（0〜1）。ブラフになるとスコアに AI_BLUFF_BONUS が加算される
   //   callSticky  : 「粘り」。大きいほど foldThresh が実質的に下がり、降りにくくなる（コール多めの性格に）
   //
-  // ■ executeAiAction での使われ方（数値の意味を確認したいときの目安）
-  //   ・誰もベットしていないとき : スコア > raiseThresh - AI_OPEN_BET_GAP でベット、それ以外はチェック
+  // ■ executeAiAction での使われ方（数値の意味を確認したいときの目安。判断の本体は共通部品 decideAction です）
+  //   ・誰もベットしていないとき : スコア（ゆらぎ＋ブラフ加点）> raiseThresh - AI_OPEN_BET_GAP でベット、それ以外はチェック
+  //                                ブラフ加点（AI_BLUFF_BONUS）が付くのは、この「誰もベットしていないとき」だけです
   //   ・ベットされているとき     : 降りるライン = foldThresh - callSticky ＋ ポットオッズ補正
-  //                                （ポットオッズが AI_POT_ODDS_LIMIT より悪い=コール額が大きいと +AI_FOLD_ADJUST_BAD_ODDS、
-  //                                  そうでなければ AI_FOLD_ADJUST_GOOD_ODDS。少額のコールでは降りない）
+  //                                （ポットオッズが AI_POT_ODDS_LIMIT より悪いと +AI_FOLD_ADJUST_BAD_ODDS、
+  //                                  そうでなければ AI_FOLD_ADJUST_GOOD_ODDS）
+  //                                少額のコールでは降りない（上級では少額でも弱い手は降りる）
   //                                ・ベットが AI_FOLD_STRICT_RAISES 回以上入っている → 降りるライン未満で降りる
   //                                ・それ以外               → 降りるライン - AI_FOLD_MARGIN 未満で降りる
-  //                                降りない場合: スコア > raiseThresh + AI_RAISE_GAP でレイズ、それ以外はコール
+  //                                ・役もドローもない手 → 性格の looseRate（最初のラウンド）/ stationRate（それ以降）の確率でしか続けない
+  //                                ・弱い手は、レイズ合戦（2回目以降のレイズ）の終盤では付き合わない
+  //                                降りない場合: 次の3つをすべて満たすとレイズ、そうでなければコール
+  //                                  ① 手の価値（tier）が raiseTier 以上（リレイズは reraiseTier 以上）
+  //                                     ※場に危険（フラッシュ・ストレートの形など）があると tier を 1 下げて見る
+  //                                  ② スコア > raiseThresh + AI_RAISE_GAP ＋ AI_RERAISE_STEP × (ベット回数 - 1)
+  //                                  ③ レイズ回数の上限に達していない
+  //                                強いドローがあるときは、semiBluff の確率でセミブラフのレイズもする
   //
   // ■ 調整のコツ
   //   ・もっと積極的にしたい : raiseThresh を下げる / bluffRate を上げる
@@ -1824,7 +1833,7 @@
   //
   // ■ 共通の定数（上のキーと合わせて調整できます）
   const AI_SCORE_SWING = 8;               // スコアに加えるランダムなゆらぎの幅（±この値）
-  const AI_BLUFF_BONUS = 18;              // ブラフ時にスコアへ加算する値
+  const AI_BLUFF_BONUS = 18;              // ブラフ時にスコアへ加算する値（誰もベットしていないときだけ）
   const AI_OPEN_BET_GAP = 4;              // 未ベット時のベットライン = raiseThresh - この値
   const AI_RAISE_GAP = 6;                 // ベットされたときのレイズライン = raiseThresh + この値
   const AI_POT_ODDS_LIMIT = 0.25;         // ポットオッズ（コール額 ÷ (ポット＋コール額)）がこの値より悪いとき、降りるラインを上げる
@@ -1885,39 +1894,150 @@
     }
   }
 
-  function executeAiAction(ai) {
-    const level = getAiLevel();
-    const mod = applyAiLevel(getAiStyleModifiers(ai.style));
-    const baseScore = evaluateAiHandPotential(ai.cards, communityCards);
-    const swingRange = AI_SCORE_SWING * level.swingScale;
-    const swing = Math.random() * (swingRange * 2) - swingRange;
-    const isBluff = Math.random() < mod.bluffRate;
-    const effectiveScore = baseScore + swing + (isBluff ? AI_BLUFF_BONUS : 0);
+  // =====================================================================
+  // 【共通部品】AI の行動判断（5本とも同じ内容。ゲームに依存しない純粋関数）
+  //   各ゲームは「手の評価（assessXxx）」だけを用意し、判断はこの関数に任せます。
+  //   入力 c:
+  //     score        手の強さスコア（evaluateAiHandPotential。役・ドロー・ローなどを1つの数にしたもの）
+  //     tier         手の「ショーダウン価値」 0=役なし 1=弱い手 2=ふつうに強い手 3=強い手 4=とても強い手
+  //     hasDraw      まだ引ける強いドロー（フラッシュ・オープンエンドのストレート・ロー）があるか
+  //     danger       場（ボードや相手の公開カード）が、自分の手より強い役を示しているか
+  //     streetsLeft  これから配られるカードの回数（最後のベットラウンドは 0）
+  //     early        最初のベットラウンドか（プリフロップ・3rd ストリート）
+  //     toCall, pot, raises（このラウンドのベット回数。ブラインド含む）, canRaise
+  //     mod          性格の数値（getAiStyleModifiers ＋ レベル補正 ＋ AI_STYLE_EXTRA）、level  AI_LEVELS の1つ
+  //     foldAdjust   降りるラインへの追加補正（任意）  cheapMax / cheapPotMult  少額コールの基準
+  //     bigOpen / bigFacing  大きいベット/レイズに切り替えるスコアのライン（任意。超えると 'raiseBig' を返す）
+  //   戻り値: 'fold' | 'call'（チェック含む） | 'raise'（ベット含む） | 'raiseBig'
+  // =====================================================================
+  const AI_THINK_MS = 550;          // AI が行動するまでの待ち時間（ミリ秒）
+  const AI_RERAISE_STEP = 8;        // ベットが重なるたび、レイズに必要なスコアへ足す値（レイズ合戦で弱い手が付き合わない）
+  const AI_STYLE_EXTRA = {          // 性格ごとの「個性」（ここだけ書き換えれば性格を変えられます）
+    //   looseRate  : 最初のラウンドで、役の弱い手（ごみ手）に付き合う率
+    //   stationRate: 2ラウンド目以降、役もドローもなくてもベットに付き合う率（最後のラウンドは ×0.4）
+    //   raiseTier  : ベットに直面して最初にレイズするのに要る手の価値   reraiseTier: リレイズ（2回目以降のレイズ）に要る手の価値
+    //   semiBluff  : 強いドローを持つときの、セミブラフ（レイズ）の率
+    tight:      { looseRate: 0.05, stationRate: 0.03, raiseTier: 2, reraiseTier: 3, semiBluff: 0.03 },
+    balanced:   { looseRate: 0.30, stationRate: 0.10, raiseTier: 2, reraiseTier: 3, semiBluff: 0.08 },
+    calling:    { looseRate: 0.65, stationRate: 0.30, raiseTier: 2, reraiseTier: 3, semiBluff: 0.03 },
+    aggressive: { looseRate: 0.40, stationRate: 0.08, raiseTier: 2, reraiseTier: 3, semiBluff: 0.18 },
+    maniac:     { looseRate: 0.70, stationRate: 0.18, raiseTier: 2, reraiseTier: 2, semiBluff: 0.30 }
+  };
 
-    const toCall = currentBet - ai.bet;
-    const pot = getTotalPot();
+  function getAiFullModifiers(style) {
+    return Object.assign({}, applyAiLevel(getAiStyleModifiers(style)), AI_STYLE_EXTRA[style] || AI_STYLE_EXTRA.balanced);
+  }
 
-    if (toCall === 0) {
-      if (effectiveScore > mod.raiseThresh - AI_OPEN_BET_GAP && raisesCount < MAX_BETS_PER_STREET && ai.chips > 0) {
-        handleFixedBetOrRaise(ai);
-      } else {
-        handleCallCheck(ai);
-      }
-    } else {
-      const potOdds = toCall / Math.max(1, pot + toCall);
-      const cheapCall = level.cheapCall && toCall <= AI_CHEAP_CALL_MAX && pot >= AI_CHEAP_CALL_MAX * AI_CHEAP_CALL_POT_MULT;
-      const adjustedFoldLine = mod.foldThresh - mod.callSticky + (potOdds > AI_POT_ODDS_LIMIT ? AI_FOLD_ADJUST_BAD_ODDS : AI_FOLD_ADJUST_GOOD_ODDS);
+  function decideAction(c, rnd = Math.random) {
+    const m = c.mod;
+    const swingRange = AI_SCORE_SWING * c.level.swingScale;
+    const strength = c.score + (rnd() * 2 - 1) * swingRange;      // ゆらぎだけ。ブラフ加点は含めない
 
-      if (!cheapCall && effectiveScore < adjustedFoldLine && raisesCount >= AI_FOLD_STRICT_RAISES) {
-        handleFold(ai);
-      } else if (!cheapCall && effectiveScore < adjustedFoldLine - AI_FOLD_MARGIN) {
-        handleFold(ai);
-      } else if (effectiveScore > mod.raiseThresh + AI_RAISE_GAP && raisesCount < MAX_BETS_PER_STREET && ai.chips > toCall) {
-        handleFixedBetOrRaise(ai);
-      } else {
-        handleCallCheck(ai);
-      }
+    // --- 誰もベットしていない：バリューベット、またはブラフ（ブラフはこの場面だけ） ---
+    if (c.toCall === 0) {
+      const bluff = rnd() < m.bluffRate;
+      const openScore = strength + (bluff ? AI_BLUFF_BONUS : 0);
+      if (!c.canRaise || openScore <= m.raiseThresh - AI_OPEN_BET_GAP) return 'call';
+      return (c.bigOpen !== undefined && openScore > c.bigOpen) ? 'raiseBig' : 'raise';
     }
+
+    // --- ベットに直面：降りるか ---
+    const potOdds = c.toCall / Math.max(1, c.pot + c.toCall);
+    const cheapCall = c.level.cheapCall && c.toCall <= c.cheapMax && c.pot >= c.cheapMax * c.cheapPotMult;
+    const foldLine = m.foldThresh - m.callSticky + (c.foldAdjust || 0)
+      + (potOdds > AI_POT_ODDS_LIMIT ? AI_FOLD_ADJUST_BAD_ODDS : AI_FOLD_ADJUST_GOOD_ODDS);
+    if (!cheapCall) {
+      if (strength < foldLine && c.raises >= AI_FOLD_STRICT_RAISES) return 'fold';
+      if (strength < foldLine - AI_FOLD_MARGIN) return 'fold';
+      // 役もドローもない手は、性格ごとの「付き合う率」でしか続けない
+      if (c.tier === 0 && !c.hasDraw) {
+        const keepGoing = c.early ? m.looseRate : m.stationRate * (c.streetsLeft === 0 ? 0.4 : 1);
+        if (rnd() >= keepGoing) return 'fold';
+      }
+      // 弱い手は、レイズ合戦（2回目以降のレイズ）の終盤では付き合わない
+      if (c.tier === 1 && !c.hasDraw && c.raises >= 2 && c.streetsLeft <= 1 && rnd() >= m.stationRate * 2.5) return 'fold';
+    }
+
+    // --- ベットに直面：レイズするか（手の価値・場の危険・ベット回数で絞る） ---
+    if (c.canRaise) {
+      const needTier = c.raises >= 2 ? m.reraiseTier : m.raiseTier;
+      const tierEff = Math.max(0, c.tier - (c.danger ? 1 : 0));
+      const line = m.raiseThresh + AI_RAISE_GAP + Math.max(0, c.raises - 1) * AI_RERAISE_STEP;
+      if (tierEff >= needTier && strength > line) {
+        return (c.bigFacing !== undefined && strength > c.bigFacing) ? 'raiseBig' : 'raise';
+      }
+      if (c.hasDraw && c.streetsLeft > 0 && c.raises < 2 && rnd() < m.semiBluff) return 'raise';   // ドローでのセミブラフ
+    }
+    return 'call';
+  }
+
+  // =====================================================================
+  // 【オマハ・ハイロー用】手の評価：ハイの強さに加えて、ローの成立・ドロー・場の危険を返す
+  //   オマハは「ワンペア」ではほとんど勝てないので、トップペアでも tier 1 までです。
+  // =====================================================================
+  function assessOmaha(hole, board) {
+    const score = evaluateAiHandPotential(hole, board);
+    if (board.length === 0) {
+      return { score, tier: score >= 54 ? 3 : score >= 45 ? 2 : score >= 33 ? 1 : 0, hasDraw: false, danger: false, streetsLeft: 3, early: true };
+    }
+    const hi = evaluateOmahaHand(hole, board).hi;
+    const boardCat = getBoardCategory(board);
+    let category = hi.category;
+    if (category <= boardCat) {                                     // 手札が絡まない役は「役なし」
+      const improved = category >= 2 && board.length === 5 && hi.score > evaluate5High(board).score;
+      if (!improved) category = 0;
+    }
+    const boardHigh = Math.max(...board.map(c => c.rank));
+    let tier = 0;
+    if (category === 1) tier = Math.floor((hi.score - 1e10) / 10000) >= boardHigh ? 1 : 0;
+    else if (category === 2) tier = 2;
+    else if (category === 3) {
+      const tripsRank = Math.floor((hi.score - 3e10) / 1000);
+      tier = hole.filter(c => c.rank === tripsRank).length === 2 ? 3 : 2;    // セット / ボードのペアに1枚
+    } else if (category === 4) tier = 3;
+    else if (category >= 5) tier = 4;
+
+    // ロー：成立していれば、ハイが弱くても半分のポットを狙える手（A が入る 6 以下は強い）
+    const lo = getOmahaLowNow(hole, board);
+    if (lo) tier = Math.max(tier, (lo.label.endsWith('A') && Math.floor(lo.penalty / 10000) <= 6) ? 3 : 2);
+
+    let hasDraw = false;
+    if (board.length < 5 && hi.category < 4) {
+      const suitHole = {}, suitBoard = {};
+      hole.forEach(c => suitHole[c.suit] = (suitHole[c.suit] || 0) + 1);
+      board.forEach(c => suitBoard[c.suit] = (suitBoard[c.suit] || 0) + 1);
+      const flushDraw = Object.keys(suitHole).some(s => suitHole[s] >= 2 && suitBoard[s] === 2);
+      const straightDraw = getOmahaStraightDrawBonus(hole, board) >= AI_STRAIGHT_DRAW_BONUS;
+      const lowDraw = !lo && hole.some(c => getLowCardValue(c) <= 2) && getOmahaLowPotentialBonus(hole, board) > 0;
+      hasDraw = flushDraw || straightDraw || lowDraw;
+    }
+
+    const river = board.length === 5;
+    const suitB = {};
+    board.forEach(c => suitB[c.suit] = (suitB[c.suit] || 0) + 1);
+    const flushDanger = category < 5 && Math.max(...Object.values(suitB)) >= (river ? 3 : 4);
+    const br = new Set(board.map(c => c.rank));
+    if (br.has(14)) br.add(1);
+    let straightDanger = false;
+    for (let low = 1; low <= 10; low++) {
+      let n = 0;
+      for (let v = low; v < low + 5; v++) if (br.has(v)) n++;
+      if (n >= (river ? 3 : 4)) straightDanger = true;
+    }
+    const danger = flushDanger || (straightDanger && category < 4) || (boardCat >= 3 && category < 6);
+    return { score, tier, hasDraw, danger, streetsLeft: 5 - board.length, early: false };
+  }
+
+  function executeAiAction(ai) {
+    const toCall = currentBet - ai.bet;
+    const act = decideAction(Object.assign(assessOmaha(ai.cards, communityCards), {
+      mod: getAiFullModifiers(ai.style), level: getAiLevel(), toCall, pot: getTotalPot(), raises: raisesCount,
+      canRaise: raisesCount < MAX_BETS_PER_STREET && ai.chips > toCall,
+      cheapMax: AI_CHEAP_CALL_MAX, cheapPotMult: AI_CHEAP_CALL_POT_MULT
+    }));
+    if (act === 'fold') handleFold(ai);
+    else if (act === 'call') handleCallCheck(ai);
+    else handleFixedBetOrRaise(ai);
   }
 
   function finishHandByFold(winner) {
